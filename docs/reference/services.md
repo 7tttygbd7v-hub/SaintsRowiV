@@ -118,8 +118,16 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** `friends::GetFriendList` or `err::ShowNetworkServiceError` enters the SDK's service path despite the host's offline replacements.
 - **Cause:** the account-ID list overloads (with and without `Uid`) and the error overload taking `nn::Result` were not registered. The existing hooks cover `Friend` objects and an `ErrorCode` pair, which have different exported names and argument layouts.
-- **Fix:** both account-ID list overloads follow the host's offline policy. They return `RES_FAIL`, set the count to zero, and leave the ID array untouched. The Result overload logs the module and description and sends the usual applet enter and leave notifications.
+- **Fix:** both account-ID list overloads are taken over alongside the `Friend` overloads in `hle_offline.c` (originally returning `RES_FAIL`, now `RES_OK` with zero entries; see [`friends::GetFriendList` succeeds empty offline](#friendsgetfriendlist-succeeds-empty-offline)). They set the count to zero and leave the ID array untouched. The Result overload logs the module and description and sends the usual applet enter and leave notifications.
 - **Found on:** Super Kirby Clash 1.0.1, SDK 7.4.0, in [PikaMan80's patch for issue #987](https://github.com/seedds/nxnative/issues/987).
+
+### `friends::GetFriendList` succeeds empty offline
+
+- **Symptom:** `CRASH sig=5` (`AbortObserver called`) during start-up right after save commits, under `nn::diag::detail::AbortImpl` called right after `nn::friends::GetFriendList` (`main+0x3439674`).
+- **Cause:** Horizon's `nn::friends::GetFriendList` reads the local friend cache offline and returns `ResultSuccess` with `*outCount = 0` when the user has no friends. The host's offline takeovers (`hle_friends.c`, `hle_offline.c`) returned `RES_FAIL`, and the game wraps `GetFriendList` in `NN_ABORT_UNLESS_RESULT_SUCCESS`.
+- **Fix:** all four `nn::friends::GetFriendList` overloads (`Friend` and `NetworkServiceAccountId`, with and without `Uid`) return `RES_OK`, set `*count = 0`, and leave the output array untouched (`hle_friends.c`, `hle_offline.c`). Bound to the SDK symbols with no title or build gate.
+- **Check:** `make -C dm/host/tests GAME=010015100B514000 build/t_friends build/t_server_environment`, then running both binaries, resolves all four registered overloads and checks `RES_OK`, zero count, null-output handling, and untouched client storage.
+- **Found on:** [Double Dragon & Kunio-kun: Retro Brawler Bundle](../../dm/games/0100C0E00F0AC000/README.md) (1.0.0, SDK 6.4.2).
 
 ### SDK 6's `account::OpenPreselectedUser` returns a Result
 
@@ -1680,6 +1688,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** `dm_sk_setopt` and `dm_sk_getopt` handle `IPPROTO_IP` (`level == 0`) options `IP_TOS` (3, `int`), `IP_TTL` (4, `int`, default 64, validated `0..255`), `IP_MULTICAST_TTL` (10, default 1, validated `0..255`), and `IP_MULTICAST_LOOP` (11, default 1, stored as `0`/`1`) on offline `SK_UDP` descriptors, accepting both 1-byte and `int` buffers for options 10 and 11. Invalid sizes/ranges fail with `EINVAL` and unsupported options (including multicast group membership) keep returning `ENOPROTOOPT`.
 - **Check:** `t_net_loopback` verifies default values, byte and `int` round-trips, out-of-range and invalid-size `EINVAL`, and unknown-option `ENOPROTOOPT`.
 - **Found on:** Grounded (`01006F301AE9C000`, v1.13 / `v851968`, Unreal Engine 4; PR #3888, not yet in the games table).
+
+### `SO_NO_OFFLOAD` and `SO_NO_DDP` are accepted
+
+- **Symptom:** a mission never starts: the loading screen ("Initializing mission") stays for ever with its tips cycling, the game draws at its frame rate, memory stays flat, and the `Network` thread takes a whole core from the menus on (`threads up to frame …: top: 0x1020 'Network' … 999 ms/s`). No red line, no crash. `DM_HLECOUNT` shows `nn::socket::Socket` and `Bind` twice, `SetSockOpt` once and no other socket call.
+- **Cause:** CryNetwork's socket manager (`CSocketIOManagerSelect::Init`, Crysis 3 Remastered `main+0x1026560`) makes two UDP wake-up sockets, binds them (127.0.0.1 from port 0x401 up, then any address) and sets `SOL_SOCKET` option 0x4000 on both; when a call fails it returns false and the engine runs on a null manager, whose `CreateDatagramSocket` returns no socket (`main+0x101ca90`: `str xzr, [x8]; ret`) and whose poll returns at once (the spinning thread). Every game start then fails in `CNetNub::Init` → `CNetwork::CreateNub("<local>:64087")` → `CActionGame::Init` (`GameWarning("Failed initializing game")`), and the front end keeps its loading screen. Horizon's sockets are FreeBSD's, where 0x4000 is `SO_NO_OFFLOAD` and 0x8000 `SO_NO_DDP`: plain `so_options` bits any socket takes. The offline service answered `ENOPROTOOPT` (42), and network mode's `net_option` answered `ENOPROTOOPT` (92), so `DM_NETWORK=lan` did not help.
+- **Fix:** both transports accept the two options and keep them per socket, and `GetSockOpt` reads the option's bit back as FreeBSD does (`hle_net.c` `dm_sk_setopt` / `dm_sk_getopt`, `hle_net_backend.c` `dm_net_sockopt`; macOS has neither option, so nothing goes to the host socket).
+- **Check:** `t_net_loopback` (offline) and `t_net` (network mode) set, read back and clear them. Found with `DM_PROBE` on the engine's warning function (`main+0x690bd0`, the format string in x0), which is a live engine log in a release build that writes none.
+- **Found on:** Crysis 3 Remastered (`0100CD3010AE2000`, 1.3.0, Saber's CryEngine port, SDK 10.8; provisional profile): with the fix `map Tutorial nb` loads the level and the game plays at 30 fps. Crysis 2 Remastered (`0100582010AE0000`) has the same manager.
 
 ### LAN rooms across nxnative devices
 

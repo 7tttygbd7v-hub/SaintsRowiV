@@ -53,7 +53,7 @@ uint32_t arm32_alloc_aux(size_t size, size_t align) {
     return next - (uint32_t)size;
 }
 
-static uint32_t arm32_dup_str(const char *s) {
+uint32_t arm32_dup_str(const char *s) {
     if (!s) return 0;
     // Cache small static strings (glGetString etc.) so repeated calls don't grow aux pool
     static struct { const char *host; uint32_t g32; } cache[128];
@@ -83,7 +83,14 @@ void arm32_thread_init(uint32_t stack_top32) {
     *(uint32_t *)(tlr + 0x1F8) = tlr32 + 0x200u; // harmless backup
     // Copy current thread handle if already initialized in host TLR, and point g_keytlr to 32-bit TLR
     uint8_t *host_tlr = (uint8_t *)pthread_getspecific(g_keytlr);
-    if (host_tlr) *(uint32_t *)(tlr + 0x110) = *(uint32_t *)(host_tlr + 0x110);
+    if (host_tlr && *(uint32_t *)(host_tlr + 0x110)) {
+        *(uint32_t *)(tlr + 0x110) = *(uint32_t *)(host_tlr + 0x110);
+    } else {
+        // Host-spawned helper threads (e.g. dm_guest_thread_spawn) have no Horizon thread handle;
+        // assign a unique non-zero tag so SDK mutexes (SignalEvent, etc.) see a valid owner.
+        static _Atomic uint32_t g_aux_tid = 0x1F000u;
+        *(uint32_t *)(tlr + 0x110) = atomic_fetch_add(&g_aux_tid, 1u);
+    }
     pthread_setspecific(g_keytlr, tlr);
 
     c->r[13] = stack_top32;
@@ -105,15 +112,31 @@ uint32_t arm32_call_ctx(arm32_ctx_t *ctx, uint32_t fn_addr32) {
     return ctx->r[0];
 }
 
-uint32_t arm32_call(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+uint32_t arm32_call6(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t s0, uint32_t s1) {
     arm32_ctx_t *ctx = &g_arm32_ctx;
     if (!g_arm32_ctx_init) die("arm32_call before arm32_thread_init");
-    uint32_t saved_lr = ctx->r[14];
+    // Save outer guest registers so re-entrant calls from inside HLE handlers preserve caller state.
+    uint32_t saved_r[16];
+    uint32_t saved_nzcv = ctx->nzcv, saved_qge = ctx->q_ge, saved_fnzcv = ctx->fpscr_nzcv, saved_fpscr = ctx->fpscr;
+    uint8_t saved_v[16 * 16];
+    memcpy(saved_r, ctx->r, sizeof saved_r);
+    memcpy(saved_v, ctx->v, sizeof saved_v);
+    uint32_t sp = (ctx->r[13] - 16u) & ~7u;
+    *(uint32_t *)(g_guest32_base + sp + 0) = s0;
+    *(uint32_t *)(g_guest32_base + sp + 4) = s1;
     ctx->r[0] = r0; ctx->r[1] = r1; ctx->r[2] = r2; ctx->r[3] = r3;
+    ctx->r[13] = sp;
     ctx->r[14] = ARM32_RETURN_SENTINEL;
     arm32_enter(ctx, fn_addr32);
-    ctx->r[14] = saved_lr;
-    return ctx->r[0];
+    uint32_t ret = ctx->r[0];
+    memcpy(ctx->r, saved_r, sizeof saved_r);
+    memcpy(ctx->v, saved_v, sizeof saved_v);
+    ctx->nzcv = saved_nzcv; ctx->q_ge = saved_qge; ctx->fpscr_nzcv = saved_fnzcv; ctx->fpscr = saved_fpscr;
+    return ret;
+}
+
+uint32_t arm32_call(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    return arm32_call6(fn_addr32, r0, r1, r2, r3, 0, 0);
 }
 
 uint64_t arm32_read_cntpct(void) { return guest_ticks(); }
@@ -305,7 +328,7 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         uint32_t sp = g[13], sp_lim = (sp + 0x10000u) & ~0xffffu;
         if (sp_lim - sp > 0x400) sp_lim = sp + 0x400;
         for (uint32_t a = sp; a + 4 <= sp_lim && pos < 440; a += 4) {
-            if (a < ARM32_MOD_START || a >= 0xf8000000u) break;
+            if (a < ARM32_MOD_START || a >= ARM32_HEAP_START + ARM32_HEAP_SIZE) break;
             uint32_t w = *(const uint32_t *)arm32_ptr(a);
             uint32_t moff = 0; const char *mn = arm32_pc_desc(w, &moff);
             if (mn && mn[0] != '?') pos += snprintf(bt + pos, sizeof bt - (size_t)pos, " [+0x%x]%s+%#x", a - sp, mn, moff);
@@ -335,6 +358,20 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         r[0] = g32_to_host(g[0]); r[1] = g[1];
         svc_dispatch((int)num, r);
         g[0] = (uint32_t)r[0];
+        return;
+    case 0x34: // WaitForAddress(addr [r0], arb_type [r1], value [r2], timeout [r3:r4])
+        r[0] = g32_to_host(g[0]); r[1] = g[1]; r[2] = g[2]; r[3] = ((uint64_t)g[4] << 32) | g[3];
+        svc_dispatch(0x34, r);
+        g[0] = (uint32_t)r[0];
+        return;
+    case 0x35: // SignalToAddress(addr [r0], sig_type [r1], value [r2], count [r3])
+        r[0] = g32_to_host(g[0]); r[1] = g[1]; r[2] = g[2]; r[3] = (int32_t)g[3];
+        svc_dispatch(0x35, r);
+        g[0] = (uint32_t)r[0];
+        return;
+    case 0x45: // CreateEvent() -> r0=res, r1=write_handle, r2=read_handle
+        svc_dispatch(0x45, r);
+        g[0] = (uint32_t)r[0]; g[1] = (uint32_t)r[1]; g[2] = (uint32_t)r[2];
         return;
     default:
         r[0] = g[0]; r[1] = g[1]; r[2] = g[2]; r[3] = g[3];
@@ -468,6 +505,10 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
     } while (0)
 
     char ret_t = sig[0];
+    uint32_t sret_g32 = 0;
+    // AAPCS32: composite return types > 4 bytes (e.g. 8-byte LanguageCode, TimeSpan, PosixTime, CalendarTime)
+    // are returned in memory through a hidden pointer passed in r0, shifting explicit parameters by one register.
+    if (ret_t == 'R') sret_g32 = NEXT_U32();
     const char *p = sig + 2; // skip "R:"
     for (; *p; p++) {
         switch (*p) {
@@ -534,6 +575,10 @@ static void arm32_marshal_call(arm32_ctx_t *ctx, void *fn, const char *sig) {
     case 'v': break;
     case 'i': ctx->r[0] = (uint32_t)r64; break;
     case 'l': ctx->r[0] = (uint32_t)r64; ctx->r[1] = (uint32_t)(r64 >> 32); break;
+    case 'R':
+        if (sret_g32) *(uint64_t *)arm32_ptr(sret_g32) = r64;
+        ctx->r[0] = sret_g32;
+        break;
     case 'P': ctx->r[0] = host_to_g32(r64); break;
     case 'S': ctx->r[0] = arm32_dup_str((const char *)(uintptr_t)r64); break;
     default: break;
@@ -729,6 +774,26 @@ static void arm32_nvn_cmd_mem_trampoline(void *c, int ev, size_t min_size, void 
     pthread_mutex_unlock(&g_nvn_cmd_cb_mu);
     if (fn32) arm32_call(fn32, host_to_g32((uint64_t)(uintptr_t)c), (uint32_t)ev, (uint32_t)min_size, host_to_g32((uint64_t)(uintptr_t)data));
 }
+static void custom_nvnMemoryPoolMapVirtual(arm32_ctx_t *ctx, void *fn) {
+    // NVNmappingRequest is 0x28 bytes on both ARM32 and ARM64:
+    //   +0x00: NVNmemoryPool *physicalPool (4B + 4B alignment pad on ARM32; 8B on ARM64)
+    //   +0x08: int64_t physicalOffset, +0x10: int64_t virtualOffset, +0x18: uint64_t size, +0x20: int32_t storageClass
+    void *pool = arm32_ptr(ctx->r[0]);
+    int n = (int)ctx->r[1];
+    const uint8_t *rq32 = (const uint8_t *)arm32_ptr(ctx->r[2]);
+    struct { void *phys; int64_t poff, voff; uint64_t size; int32_t sc, pad; } stk[64], *rq64 = stk;
+    if (n > 64) rq64 = calloc((size_t)n, sizeof *rq64);
+    for (int i = 0; i < n && rq32 && rq64; i++) {
+        uint32_t p32 = 0;
+        memcpy(&p32, rq32 + (size_t)i * 0x28, 4);
+        memcpy(&rq64[i].poff, rq32 + (size_t)i * 0x28 + 8, 0x20);
+        rq64[i].phys = arm32_ptr(p32);
+    }
+    typedef unsigned (*f_t)(void *, int, const void *);
+    ctx->r[0] = ((f_t)fn)(pool, n, (n > 0 && rq32) ? rq64 : NULL);
+    if (rq64 != stk) free(rq64);
+}
+
 static void custom_nvnCommandBufferSetMemoryCallback(arm32_ctx_t *ctx, void *fn) {
     void *c = arm32_ptr(ctx->r[0]);
     uint32_t fn32 = ctx->r[1];
@@ -783,7 +848,16 @@ static void custom_nn_pl_GetSharedFontAddress(arm32_ctx_t *ctx, void *fn) {
 #include "arm32_bridges_gen.h"
 
 // Hand-written overrides & OpenGL/EGL/macro-expanded bridges (checked BEFORE g_gen_bridges)
+static void custom_pop_notification(arm32_ctx_t *ctx, void *fn) {
+    (void)fn;
+    extern uint32_t arm32_pop_notification(void);
+    dm_thread_native_wait(1);
+    ctx->r[0] = arm32_pop_notification();
+    dm_thread_native_wait(0);
+}
+
 static const arm32_bridge_ent g_bridges[] = {
+    { "_ZN2nn2oe22PopNotificationMessageEv", NULL, NULL, custom_pop_notification, 1 },
     // ---- EGL ----
     { "eglGetProcAddress",    NULL, NULL,     custom_eglGetProcAddress, 0 },
     { "nvnBootstrapLoader",   NULL, NULL,     custom_nvnBootstrapLoader, 1 },
@@ -792,6 +866,7 @@ static const arm32_bridge_ent g_bridges[] = {
     { "nvnWindowBuilderSetTextures", NULL, NULL, custom_nvnWindowBuilderSetTextures, 0 },
     { "nvnProgramSetShaders", NULL, NULL,     custom_nvnProgramSetShaders, 0 },
     { "nvnProgramSetShadersExt", NULL, NULL,  custom_nvnProgramSetShadersExt, 0 },
+    { "nvnMemoryPoolMapVirtual", NULL, NULL,  custom_nvnMemoryPoolMapVirtual, 0 },
     { "nvnCommandBufferSetRenderTargets", NULL, NULL, custom_nvnCommandBufferSetRenderTargets, 0 },
     { "nvnCommandBufferSetMemoryCallback", NULL, NULL, custom_nvnCommandBufferSetMemoryCallback, 0 },
     { "nvnDeviceInstallDebugCallback", NULL, NULL, custom_nop_ok, 0 },
