@@ -34,6 +34,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 
 - [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](dm/games/04006F8002326000/README.md)
 - [Assassin's Creed Shadows](dm/games/04008150213A2000/README.md) — Animus Hub and opening Kyoto sequence tested with the Mac development build
+- [Back to the Dawn](dm/games/040055202608A000/README.md) — title, character setup and opening sequence tested with the Mac development build
 - [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md)
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)
@@ -63,7 +64,9 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](dm/games/040019A01E2F2001/README.md)
 - [Mewgenics](dm/games/04009B802881A000/README.md)
 - [Mina the Hollower – Nintendo Switch 2 Edition](dm/games/0400DCD01F306000/README.md) — up to 120 fps
+- [Minecraft: Nintendo Switch 2 Edition](dm/games/04008A90274EC000/README.md) — Vibrant Visuals world tested with the Mac development build
 - [MONSTER HUNTER STORIES 3: TWISTED REFLECTION](dm/games/0400D1E0237CC000/README.md)
+- [MOUSE: P.I. For Hire](dm/games/040094B02455C000/README.md)
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md)
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2

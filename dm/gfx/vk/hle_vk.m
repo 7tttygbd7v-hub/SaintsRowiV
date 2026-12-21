@@ -56,6 +56,10 @@ static int g_log;
             "    adrp x16, _h_" #name "@PAGE\n    add x16, x16, _h_" #name "@PAGEOFF\n    b _dm_bigstack_enter\n"); \
     DM_REGISTER("swhle", hle_ent, e_##name, {#name, (void *)h_##name##_bs}); \
     static ret h_##name(__VA_ARGS__)
+// VK_ALIAS: register a promoted core or extension alias for an existing VK() entry point
+#define VK_ALIAS(alias, target)                                                                  \
+    static const PFN_##alias chk_##alias __attribute__((unused)) = h_##target;                   \
+    DM_REGISTER("swhle", hle_ent, e_##alias, {#alias, (void *)h_##target})
 
 static uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
 static uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
@@ -458,7 +462,7 @@ struct VkImage_T { __strong id<MTLTexture> tex; const fmt_t *f; VkFormat fmt; Vk
                   VkDeviceMemory cmem; VkDeviceSize coff; uint8_t *shadow; uint8_t conv_synced;   // a linear image of a converted format (fmt_t.conv): its memory, last unpacked bytes, and whether the first upload completed
                   uint8_t bcm, bpp, nvnf;   // a BC format on a GPU without BC (bc_store): BC_ASTC or BC_UNPACK, the decompressed texel size, the NVN format number
                   int swap; };   // one of a swap chain's images: the swap chain owns it
-struct VkImageView_T { __strong id<MTLTexture> tex; VkImage img; };
+struct VkImageView_T { __strong id<MTLTexture> tex; VkImage img; VkFormat fmt; };
 struct VkSampler_T { __strong id<MTLSamplerState> s; __strong VkSamplerMetal *ref; };
 typedef struct {
     shinfo info;
@@ -873,6 +877,13 @@ static void pdev_feats_ext(void *pn) {
             ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)(void *)s)->extendedDynamicState = VK_TRUE;
         else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT) {
             VkPhysicalDevice4444FormatsFeaturesEXT *x = (void *)s; x->formatA4R4G4B4 = x->formatA4B4G4R4 = VK_TRUE;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES)
+            ((VkPhysicalDeviceSynchronization2Features *)(void *)s)->synchronization2 = VK_TRUE;
+        else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES)
+            ((VkPhysicalDeviceDynamicRenderingFeatures *)(void *)s)->dynamicRendering = VK_TRUE;
+        else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            VkPhysicalDeviceVulkan13Features *x = (void *)s;
+            x->synchronization2 = VK_TRUE; x->dynamicRendering = VK_TRUE;
         }
     }
 }
@@ -1299,7 +1310,7 @@ VKB(vkCreateImageView, VkResult, VkDevice d, const VkImageViewCreateInfo *ci, co
     MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(swz(ci->components.r, MTLTextureSwizzleRed), swz(ci->components.g, MTLTextureSwizzleGreen),
                                                                  swz(ci->components.b, MTLTextureSwizzleBlue), bc1rgb ? MTLTextureSwizzleOne : swz(ci->components.a, MTLTextureSwizzleAlpha));
     int ident = sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
-    VkImageView v = zalloc(sizeof *v); v->img = im;
+    VkImageView v = zalloc(sizeof *v); v->img = im; v->fmt = f && f->pf != MTLPixelFormatInvalid ? ci->format : im->fmt;
     if (pf == im->tex.pixelFormat && tt == im->tex.textureType && !r->baseMipLevel && lv == im->mips && !r->baseArrayLayer && ly == im->layers && ident) v->tex = im->tex;
     else @autoreleasepool {
         v->tex = [im->tex newTextureViewWithPixelFormat:pf textureType:tt levels:NSMakeRange(r->baseMipLevel, lv)
@@ -1971,12 +1982,30 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         const VkPipelineMultisampleStateCreateInfo *ms = ci->pMultisampleState;
         pd.rasterSampleCount = ms ? umax(1, ms->rasterizationSamples) : 1; pd.alphaToCoverageEnabled = ms && ms->alphaToCoverageEnable;
         VkRenderPass rp = ci->renderPass;
-        const rsub *sub = &rp->sub[umin(ci->subpass, rp->nsub - 1)];   // the formats of the subpass the pipeline draws in
+        const rsub *sub = rp ? &rp->sub[umin(ci->subpass, rp->nsub - 1)] : NULL;   // the formats of the subpass the pipeline draws in (none with dynamic rendering)
         const VkPipelineColorBlendStateCreateInfo *cb = ci->pColorBlendState;
         if (cb && cb->logicOpEnable && cb->logicOp != VK_LOGIC_OP_COPY) p->logic = cb->logicOp;   // reported when it draws (pre_draw): Hagi creates every pipeline of its database at boot
-        for (uint32_t i = 0; i < sub->ncol; i++) {
-            int at = sub->col[i]; if (at < 0) continue;
-            const fmt_t *f = fmt_of(rp->att[at].fmt); MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
+        uint32_t ncol = 0; VkFormat col_fmt[8] = {0}; const fmt_t *df = NULL, *sf = NULL;
+        if (rp) {
+            ncol = umin(sub->ncol, 8);
+            for (uint32_t i = 0; i < ncol; i++) { int at = sub->col[i]; col_fmt[i] = at >= 0 ? rp->att[at].fmt : VK_FORMAT_UNDEFINED; }
+            df = sf = sub->depth >= 0 ? fmt_of(rp->att[sub->depth].fmt) : NULL;
+        } else {
+            const VkPipelineRenderingCreateInfo *ri = NULL;
+            for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext)
+                if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) { ri = (const void *)s; break; }
+            if (ri) {
+                if (ri->viewMask) RED1("dynamic rendering multiview (viewMask %#x) not implemented", ri->viewMask);
+                if (ri->colorAttachmentCount > 8) RED1("dynamic rendering pipeline with %u color attachments (limit 8)", ri->colorAttachmentCount);
+                ncol = umin(ri->colorAttachmentCount, 8);
+                for (uint32_t i = 0; i < ncol; i++) col_fmt[i] = ri->pColorAttachmentFormats ? ri->pColorAttachmentFormats[i] : VK_FORMAT_UNDEFINED;
+                if (ri->depthAttachmentFormat) df = fmt_of(ri->depthAttachmentFormat);
+                if (ri->stencilAttachmentFormat) sf = fmt_of(ri->stencilAttachmentFormat);
+            }
+        }
+        for (uint32_t i = 0; i < ncol; i++) {
+            if (col_fmt[i] == VK_FORMAT_UNDEFINED) continue;
+            const fmt_t *f = fmt_of(col_fmt[i]); MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
             ca.pixelFormat = f ? f->pf : MTLPixelFormatInvalid;
             if (cb && i < cb->attachmentCount) {
                 const VkPipelineColorBlendAttachmentState *b = &cb->pAttachments[cb->attachmentCount > 1 ? i : 0];
@@ -1989,14 +2018,13 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             }
         }
         if (cb) memcpy(p->blend, cb->blendConstants, sizeof p->blend);
-        const fmt_t *df = sub->depth >= 0 ? fmt_of(rp->att[sub->depth].fmt) : NULL;
-        p->has_depth = fmt_has_depth(df); p->has_stencil = fmt_has_stencil(df);
+        p->has_depth = fmt_has_depth(df); p->has_stencil = fmt_has_stencil(sf);
         if (p->has_depth) pd.depthAttachmentPixelFormat = df->pf;
-        if (p->has_stencil) pd.stencilAttachmentPixelFormat = df->pf;
+        if (p->has_stencil) pd.stencilAttachmentPixelFormat = sf->pf;
         p->db_ok = p->has_depth && !(rs && rs->rasterizerDiscardEnable);
         if (p->dyn_db) { p->dbk = DBND_OFF; p->db[0] = 0; p->db[1] = 1; }   // Vulkan ignores static min/maxDepthBounds when dynamic
         const VkPipelineDepthStencilStateCreateInfo *ds = ci->pDepthStencilState;
-        if (df && ds) {
+        if ((p->has_depth || p->has_stencil) && ds) {
             p->dtest = ds->depthTestEnable != 0; p->dwrite = ds->depthWriteEnable != 0; p->dcmp = (MTLCompareFunction)ds->depthCompareOp;
             p->stencil = ds->stencilTestEnable != 0; p->sf = ds->front; p->sb = ds->back; p->sref_f = ds->front.reference; p->sref_b = ds->back.reference;
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -2106,10 +2134,24 @@ VKB(vkDestroyPipeline, void, VkDevice d, VkPipeline p, const VkAllocationCallbac
 }
 
 // ---------- Command buffers: recording ----------
-enum { C_BRP = 1, C_ERP, C_PIPE, C_SETS, C_VB, C_IB, C_VP, C_SC, C_DRAWI, C_COPYB, C_COPYB2I, C_DRAW, C_PUSH, C_COPYI, C_COPYI2B, C_QRESET, C_QTS, C_QBEGIN, C_QEND, C_CLEARI, C_STENCIL,
+enum { C_BRP = 1, C_BREND, C_ERP, C_PIPE, C_SETS, C_VB, C_IB, C_VP, C_SC, C_DRAWI, C_COPYB, C_COPYB2I, C_DRAW, C_PUSH, C_COPYI, C_COPYI2B, C_QRESET, C_QTS, C_QBEGIN, C_QEND, C_CLEARI, C_STENCIL,
        C_DISPATCH, C_DYN, C_DRAWIND, C_FILL, C_UPDATE, C_RESOLVE, C_BLIT, C_EV, C_EXEC, C_QCOPY, C_CLEARA, C_BARRIER, C_VPC, C_SCC, C_EDS, C_NSUB };
 typedef struct { uint32_t op, size; } chdr;
 typedef struct c_brp_s { VkRenderPass rp; VkFramebuffer fb; VkRect2D area; uint32_t nclear; VkClearValue clear[]; } c_brp;
+typedef struct {
+    VkImageView view, resolve;
+    VkResolveModeFlagBits resolve_mode;
+    VkAttachmentLoadOp load;
+    VkAttachmentStoreOp store;
+    VkClearValue clear;
+} rend_att;
+typedef struct {
+    VkRenderingFlags flags;
+    VkRect2D area;
+    uint32_t layers, ncol;
+    int has_depth, has_stencil;
+    rend_att col[8], depth, stencil;
+} c_brend;
 typedef struct { VkPipeline p; int compute; } c_pipe;
 typedef struct { uint32_t first, n, ndyn; int compute; VkDescriptorSet s[8]; uint64_t compat[8]; uint32_t dyn[]; } c_sets;
 typedef struct { uint32_t first, n; VkBuffer b[14]; VkDeviceSize o[14]; VkDeviceSize s[14]; uint32_t smask; } c_vb;   // s/smask: strides from vkCmdBindVertexBuffers2EXT
@@ -2198,6 +2240,21 @@ VK(vkCmdBeginRenderPass, void, VkCommandBuffer cb, const VkRenderPassBeginInfo *
     if (nc) memcpy(c->clear, bi->pClearValues, nc * sizeof(VkClearValue));
 }
 VK(vkCmdEndRenderPass, void, VkCommandBuffer cb) { rec(cb, C_ERP, 0); }
+static rend_att copy_rend_att(const VkRenderingAttachmentInfo *a) {
+    return (rend_att){a->imageView, a->resolveImageView, a->resolveMode, a->loadOp, a->storeOp, a->clearValue};
+}
+VK(vkCmdBeginRendering, void, VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    if (ri->viewMask) RED1("vkCmdBeginRendering multiview (viewMask %#x) not implemented", ri->viewMask);
+    if (ri->colorAttachmentCount > 8) RED1("vkCmdBeginRendering with %u color attachments (limit 8)", ri->colorAttachmentCount);
+    c_brend *c = rec(cb, C_BREND, sizeof *c);
+    memset(c, 0, sizeof *c);
+    c->flags = ri->flags; c->area = ri->renderArea; c->layers = umax(1, ri->layerCount);
+    c->ncol = umin(ri->colorAttachmentCount, 8);
+    for (uint32_t i = 0; i < c->ncol; i++) if (ri->pColorAttachments) c->col[i] = copy_rend_att(&ri->pColorAttachments[i]);
+    if (ri->pDepthAttachment && ri->pDepthAttachment->imageView) { c->has_depth = 1; c->depth = copy_rend_att(ri->pDepthAttachment); }
+    if (ri->pStencilAttachment && ri->pStencilAttachment->imageView) { c->has_stencil = 1; c->stencil = copy_rend_att(ri->pStencilAttachment); }
+}
+VK(vkCmdEndRendering, void, VkCommandBuffer cb) { rec(cb, C_ERP, 0); }
 static int bind_point(VkPipelineBindPoint bp) {   // 1 compute, 0 graphics, -1 other
     if (bp == VK_PIPELINE_BIND_POINT_COMPUTE) return 1;
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) return 0;
@@ -2309,6 +2366,21 @@ VK(vkCmdSetStencilTestEnableEXT, void, VkCommandBuffer cb, VkBool32 e) { rec_eds
 VK(vkCmdSetStencilOpEXT, void, VkCommandBuffer cb, VkStencilFaceFlags f, VkStencilOp fail, VkStencilOp pass, VkStencilOp dfail, VkCompareOp cmp) {
     rec_eds(cb, EDS_SOP, f, (uint32_t)fail, (uint32_t)pass, (uint32_t)dfail, (uint32_t)cmp);
 }
+// Vulkan 1.3 / 1.4 core names for promoted extended dynamic state and push descriptor commands
+VK_ALIAS(vkCmdPushDescriptorSet, vkCmdPushDescriptorSetKHR);
+VK_ALIAS(vkCmdPushDescriptorSetWithTemplate, vkCmdPushDescriptorSetWithTemplateKHR);
+VK_ALIAS(vkCmdBindVertexBuffers2, vkCmdBindVertexBuffers2EXT);
+VK_ALIAS(vkCmdSetViewportWithCount, vkCmdSetViewportWithCountEXT);
+VK_ALIAS(vkCmdSetScissorWithCount, vkCmdSetScissorWithCountEXT);
+VK_ALIAS(vkCmdSetCullMode, vkCmdSetCullModeEXT);
+VK_ALIAS(vkCmdSetFrontFace, vkCmdSetFrontFaceEXT);
+VK_ALIAS(vkCmdSetPrimitiveTopology, vkCmdSetPrimitiveTopologyEXT);
+VK_ALIAS(vkCmdSetDepthTestEnable, vkCmdSetDepthTestEnableEXT);
+VK_ALIAS(vkCmdSetDepthWriteEnable, vkCmdSetDepthWriteEnableEXT);
+VK_ALIAS(vkCmdSetDepthCompareOp, vkCmdSetDepthCompareOpEXT);
+VK_ALIAS(vkCmdSetDepthBoundsTestEnable, vkCmdSetDepthBoundsTestEnableEXT);
+VK_ALIAS(vkCmdSetStencilTestEnable, vkCmdSetStencilTestEnableEXT);
+VK_ALIAS(vkCmdSetStencilOp, vkCmdSetStencilOpEXT);
 VK(vkCmdDrawIndexed, void, VkCommandBuffer cb, uint32_t count, uint32_t inst, uint32_t first, int32_t voff, uint32_t first_inst) {
     *(c_drawi *)rec(cb, C_DRAWI, sizeof(c_drawi)) = (c_drawi){count, inst, first, voff, first_inst};
 }
@@ -2436,6 +2508,65 @@ VK(vkCmdPipelineBarrier, void, VkCommandBuffer cb, VkPipelineStageFlags s, VkPip
 VK(vkCmdPipelineBarrier2, void, VkCommandBuffer cb, const VkDependencyInfo *i) {
     // The layer uses one queue and tracked Metal resources. Close the encoder at the dependency so the next one sees the previous writes.
     if (i->memoryBarrierCount || i->bufferMemoryBarrierCount || i->imageMemoryBarrierCount) rec(cb, C_BARRIER, 0);
+}
+VK(vkCmdSetEvent2, void, VkCommandBuffer cb, VkEvent e, const VkDependencyInfo *di) { (void)di; h_vkCmdSetEvent(cb, e, 0); }
+VK(vkCmdResetEvent2, void, VkCommandBuffer cb, VkEvent e, VkPipelineStageFlags2 st) { (void)st; h_vkCmdResetEvent(cb, e, 0); }
+VK(vkCmdWaitEvents2, void, VkCommandBuffer cb, uint32_t n, const VkEvent *e, const VkDependencyInfo *di) { (void)cb; (void)n; (void)e; (void)di; }
+VK(vkCmdWriteTimestamp2, void, VkCommandBuffer cb, VkPipelineStageFlags2 st, VkQueryPool q, uint32_t i) {
+    VkPipelineStageFlagBits s1 = (st == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT || st == VK_PIPELINE_STAGE_2_NONE)
+        ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    h_vkCmdWriteTimestamp(cb, s1, q, i);
+}
+VK(vkCmdCopyBuffer2, void, VkCommandBuffer cb, const VkCopyBufferInfo2 *ci) {
+    VkBufferCopy stk[16], *r = ci->regionCount <= 16 ? stk : zalloc(ci->regionCount * sizeof *r);
+    for (uint32_t i = 0; i < ci->regionCount; i++) r[i] = (VkBufferCopy){ci->pRegions[i].srcOffset, ci->pRegions[i].dstOffset, ci->pRegions[i].size};
+    h_vkCmdCopyBuffer(cb, ci->srcBuffer, ci->dstBuffer, ci->regionCount, r);
+    if (r != stk) free(r);
+}
+VK(vkCmdCopyImage2, void, VkCommandBuffer cb, const VkCopyImageInfo2 *ci) {
+    VkImageCopy stk[16], *r = ci->regionCount <= 16 ? stk : zalloc(ci->regionCount * sizeof *r);
+    for (uint32_t i = 0; i < ci->regionCount; i++) {
+        const VkImageCopy2 *p = &ci->pRegions[i];
+        r[i] = (VkImageCopy){p->srcSubresource, p->srcOffset, p->dstSubresource, p->dstOffset, p->extent};
+    }
+    h_vkCmdCopyImage(cb, ci->srcImage, ci->srcImageLayout, ci->dstImage, ci->dstImageLayout, ci->regionCount, r);
+    if (r != stk) free(r);
+}
+VK(vkCmdCopyBufferToImage2, void, VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *ci) {
+    VkBufferImageCopy stk[16], *r = ci->regionCount <= 16 ? stk : zalloc(ci->regionCount * sizeof *r);
+    for (uint32_t i = 0; i < ci->regionCount; i++) {
+        const VkBufferImageCopy2 *p = &ci->pRegions[i];
+        r[i] = (VkBufferImageCopy){p->bufferOffset, p->bufferRowLength, p->bufferImageHeight, p->imageSubresource, p->imageOffset, p->imageExtent};
+    }
+    h_vkCmdCopyBufferToImage(cb, ci->srcBuffer, ci->dstImage, ci->dstImageLayout, ci->regionCount, r);
+    if (r != stk) free(r);
+}
+VK(vkCmdCopyImageToBuffer2, void, VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *ci) {
+    VkBufferImageCopy stk[16], *r = ci->regionCount <= 16 ? stk : zalloc(ci->regionCount * sizeof *r);
+    for (uint32_t i = 0; i < ci->regionCount; i++) {
+        const VkBufferImageCopy2 *p = &ci->pRegions[i];
+        r[i] = (VkBufferImageCopy){p->bufferOffset, p->bufferRowLength, p->bufferImageHeight, p->imageSubresource, p->imageOffset, p->imageExtent};
+    }
+    h_vkCmdCopyImageToBuffer(cb, ci->srcImage, ci->srcImageLayout, ci->dstBuffer, ci->regionCount, r);
+    if (r != stk) free(r);
+}
+VK(vkCmdBlitImage2, void, VkCommandBuffer cb, const VkBlitImageInfo2 *ci) {
+    VkImageBlit stk[16], *r = ci->regionCount <= 16 ? stk : zalloc(ci->regionCount * sizeof *r);
+    for (uint32_t i = 0; i < ci->regionCount; i++) {
+        const VkImageBlit2 *p = &ci->pRegions[i];
+        r[i] = (VkImageBlit){p->srcSubresource, {p->srcOffsets[0], p->srcOffsets[1]}, p->dstSubresource, {p->dstOffsets[0], p->dstOffsets[1]}};
+    }
+    h_vkCmdBlitImage(cb, ci->srcImage, ci->srcImageLayout, ci->dstImage, ci->dstImageLayout, ci->regionCount, r, ci->filter);
+    if (r != stk) free(r);
+}
+VK(vkCmdResolveImage2, void, VkCommandBuffer cb, const VkResolveImageInfo2 *ci) {
+    VkImageResolve stk[16], *r = ci->regionCount <= 16 ? stk : zalloc(ci->regionCount * sizeof *r);
+    for (uint32_t i = 0; i < ci->regionCount; i++) {
+        const VkImageResolve2 *p = &ci->pRegions[i];
+        r[i] = (VkImageResolve){p->srcSubresource, p->srcOffset, p->dstSubresource, p->dstOffset, p->extent};
+    }
+    h_vkCmdResolveImage(cb, ci->srcImage, ci->srcImageLayout, ci->dstImage, ci->dstImageLayout, ci->regionCount, r);
+    if (r != stk) free(r);
 }
 
 // ---------- Command buffers: replay at submit ----------
@@ -2700,6 +2831,107 @@ static void next_sub(rs_t *s) {
     const c_brp *c = s->rp_begin;
     if (!c || !s->rpd || s->rp_sub + 1 >= c->rp->nsub) { RED1("vkCmdNextSubpass past the render pass's last subpass"); return; }
     begin_sub(s, c, s->rp_sub + 1);
+}
+static void begin_rend(rs_t *s, const c_brend *c) {
+    end_blit(s); end_comp(s);
+    end_rp(s, 1); s->cut = 0; s->rp_begin = NULL;   // dynamic rendering has no subpasses: vkCmdNextSubpass in it is reported (next_sub)
+    for (int i = 0; i < 8; i++) { s->rp_res[i] = nil; s->rt_color[i] = NULL; }
+    s->rp_area = c->area;
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    int resuming = (c->flags & VK_RENDERING_RESUMING_BIT) != 0;
+    int suspending = (c->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+    uint32_t w = UINT32_MAX, h = UINT32_MAX; int any_att = 0;
+    VkClearAttachment pclears[10]; uint32_t npclear = 0;
+    for (uint32_t i = 0; i < c->ncol; i++) {
+        const rend_att *at = &c->col[i];
+        if (!at->view || !at->view->tex) continue;
+        any_att = 1;
+        MTLRenderPassColorAttachmentDescriptor *ca = d.colorAttachments[i];
+        ca.texture = at->view->tex; w = umin(w, (uint32_t)ca.texture.width); h = umin(h, (uint32_t)ca.texture.height);
+        int full_c = c->layers == 1 && rect_covers_tex(c->area, ca.texture, ca.level);
+        s->rt_color[i] = fmt_of(at->view->fmt);
+        if (!resuming && at->load == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            if (full_c) { ca.loadAction = MTLLoadActionClear; ca.clearColor = fmt_clear_color(s->rt_color[i], &at->clear.color); }
+            else { ca.loadAction = MTLLoadActionLoad; pclears[npclear++] = (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = i, .clearValue.color = at->clear.color}; }
+        } else {
+            ca.loadAction = MTLLoadActionLoad;
+        }
+        s->st_col[i] = (!suspending && full_c) ? store_a(at->store) : MTLStoreActionStore;
+        ca.storeAction = MTLStoreActionUnknown;
+        if (at->resolve_mode != VK_RESOLVE_MODE_NONE && at->resolve && at->resolve->tex) {
+            id<MTLTexture> rt = at->resolve->tex;
+            if (!suspending && full_c && rect_covers_tex(c->area, rt, 0)) {
+                ca.resolveTexture = rt;
+                s->st_col[i] = at->store == VK_ATTACHMENT_STORE_OP_DONT_CARE ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
+            } else if (!suspending) {
+                s->st_col[i] = MTLStoreActionStore;
+                s->rp_res[i] = rt;
+            }
+        }
+    }
+    if (c->has_depth && c->depth.view && c->depth.view->tex) {
+        const rend_att *at = &c->depth; const fmt_t *f = fmt_of(at->view->fmt); id<MTLTexture> t = at->view->tex;
+        if (fmt_has_depth(f)) {
+            any_att = 1; w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
+            int full_d = c->layers == 1 && rect_covers_tex(c->area, t, 0);
+            if (!resuming && at->load == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                if (full_d) { d.depthAttachment.loadAction = MTLLoadActionClear; d.depthAttachment.clearDepth = at->clear.depthStencil.depth; }
+                else { d.depthAttachment.loadAction = MTLLoadActionLoad; pclears[npclear++] = (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue.depthStencil = at->clear.depthStencil}; }
+            } else {
+                d.depthAttachment.loadAction = MTLLoadActionLoad;
+            }
+            d.depthAttachment.texture = t; s->st_d = (!suspending && full_d) ? store_a(at->store) : MTLStoreActionStore; d.depthAttachment.storeAction = MTLStoreActionUnknown;
+            if (at->resolve_mode != VK_RESOLVE_MODE_NONE && at->resolve && at->resolve->tex) {
+                if (!suspending && full_d && rect_covers_tex(c->area, at->resolve->tex, 0)) {
+                    d.depthAttachment.resolveTexture = at->resolve->tex;
+                    d.depthAttachment.depthResolveFilter = at->resolve_mode == VK_RESOLVE_MODE_MIN_BIT ? MTLMultisampleDepthResolveFilterMin :
+                        at->resolve_mode == VK_RESOLVE_MODE_MAX_BIT ? MTLMultisampleDepthResolveFilterMax : MTLMultisampleDepthResolveFilterSample0;
+                    s->st_d = at->store == VK_ATTACHMENT_STORE_OP_DONT_CARE ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
+                } else if (!suspending) RED1("partial dynamic rendering depth resolve not implemented");
+            }
+        }
+    }
+    if (c->has_stencil && c->stencil.view && c->stencil.view->tex) {
+        const rend_att *at = &c->stencil; const fmt_t *f = fmt_of(at->view->fmt); id<MTLTexture> t = at->view->tex;
+        if (t.pixelFormat == MTLPixelFormatX32_Stencil8) {
+            if (c->has_depth && c->depth.view && c->depth.view->img == at->view->img && c->depth.view->tex) t = c->depth.view->tex;
+            else if (at->view->img && at->view->img->tex) t = at->view->img->tex;
+        }
+        if (fmt_has_stencil(f)) {
+            any_att = 1; w = umin(w, (uint32_t)t.width); h = umin(h, (uint32_t)t.height);
+            int full_s = c->layers == 1 && rect_covers_tex(c->area, t, 0);
+            if (!resuming && at->load == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                if (full_s) { d.stencilAttachment.loadAction = MTLLoadActionClear; d.stencilAttachment.clearStencil = at->clear.depthStencil.stencil; }
+                else { d.stencilAttachment.loadAction = MTLLoadActionLoad; pclears[npclear++] = (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT, .clearValue.depthStencil = at->clear.depthStencil}; }
+            } else {
+                d.stencilAttachment.loadAction = MTLLoadActionLoad;
+            }
+            d.stencilAttachment.texture = t; s->st_s = (!suspending && full_s) ? store_a(at->store) : MTLStoreActionStore; d.stencilAttachment.storeAction = MTLStoreActionUnknown;
+            if (at->resolve_mode != VK_RESOLVE_MODE_NONE && at->resolve && at->resolve->tex && !suspending)
+                RED1("dynamic rendering stencil resolve not implemented");
+        }
+    }
+    if (!any_att) {
+        w = umax(1, (uint32_t)MAX(0, c->area.offset.x) + c->area.extent.width);
+        h = umax(1, (uint32_t)MAX(0, c->area.offset.y) + c->area.extent.height);
+        d.renderTargetWidth = w; d.renderTargetHeight = h; d.defaultRasterSampleCount = 1;
+    }
+    if (c->layers > 1) d.renderTargetArrayLength = c->layers;
+    if (s->sq->vis) {
+        d.visibilityResultBuffer = s->sq->vis;
+        d.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    }
+    s->rpd = d; s->rt_w = w; s->rt_h = h; s->rt_layers = c->layers;
+    if (npclear) {
+        VkClearRect r = {c->area, 0, c->layers};
+        for (uint32_t i = 0; i < npclear; i++) clear_attachment_rects(s, &pclears[i], &r, 1);
+    }
+    fan_prepare(s, (const chdr *)((const uint8_t *)s->cmd + s->cmd->size));
+    s->re = [s->cb renderCommandEncoderWithDescriptor:d]; s->enc_id = ++g_enc_id;
+    s->applied = NULL; s->cur_dss = nil; s->db_live = 0;
+    s->vp_dirty = s->sc_dirty = 1;
+    g_n_pass++;
+    occ_start(s);
 }
 // Bind the resources a shader's table row lists, for one stage (ST_*)
 static void put_buf(rs_t *s, int st, id<MTLBuffer> b, NSUInteger off, NSUInteger i) {
@@ -3395,10 +3627,11 @@ static void blit_image(rs_t *s, const c_blit *x) {
         if (!dx || !dy || !dz || a0.x == a1.x || a0.y == a1.y || a0.z == a1.z) continue;
         int color = aspect == VK_IMAGE_ASPECT_COLOR_BIT;
         int exact_aspect = (color && (sk == K_COLOR || sk == K_INT || sk == K_BLOCK)) ||
-                           (sk == K_DEPTH && aspect == VK_IMAGE_ASPECT_DEPTH_BIT) || (sk == K_STENCIL && aspect == VK_IMAGE_ASPECT_STENCIL_BIT);
+                           (sk == K_DEPTH && aspect == VK_IMAGE_ASPECT_DEPTH_BIT) || (sk == K_STENCIL && aspect == VK_IMAGE_ASPECT_STENCIL_BIT) ||
+                           (sk == K_DS && aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
         int copy = exact_aspect && a->fmt == b->fmt && a->type == b->type && dx > 0 && dy > 0 && dz > 0 &&
                    dx == a1.x - a0.x && dy == a1.y - a0.y && dz == a1.z - a0.z &&
-                   (x->filter == VK_FILTER_NEAREST || (sk != K_INT && sk != K_DEPTH && sk != K_STENCIL));
+                   (x->filter == VK_FILTER_NEAREST || (sk != K_INT && sk != K_DEPTH && sk != K_STENCIL && sk != K_DS));
         int depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT && fmt_has_depth(a->f) && a->fmt == b->fmt && x->filter == VK_FILTER_NEAREST;
         int color_transfer = color && (sk == K_COLOR || sk == K_INT || sk == K_BLOCK) && (dk == K_COLOR || dk == K_INT) &&
                              ((sk == K_INT) == (dk == K_INT)) && (sk != K_INT || (sign == fmt_is_signed_int(b->f) && x->filter == VK_FILTER_NEAREST));
@@ -3844,6 +4077,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
         const chdr *h = (const chdr *)(cb->buf + o); const void *c = h + 1; o += h->size; s->cmd = h;
         switch (h->op) {
             case C_BRP: begin_rp(s, c); break;
+            case C_BREND: begin_rend(s, c); break;
             case C_ERP: end_rp(s, 1); s->cut = 0; s->rpd = nil; s->rp_begin = NULL; break;
             case C_NSUB: next_sub(s); break;
             case C_PIPE: { const c_pipe *x = c; if (x->compute) s->cpipe = x->p; else s->pipe = x->p; break; }
@@ -4183,7 +4417,7 @@ static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32
         const chdr *h = (const chdr *)(c->buf + o); uint32_t op = h->op;
         *cap += op == C_QBEGIN;
         *nts += op == C_QTS;
-        *nsplit += op == C_BRP || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
+        *nsplit += op == C_BRP || op == C_BREND || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
                    op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_DRAWIND || op == C_EXEC || op == C_BARRIER || op == C_CLEARA;
         if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, depth + 1); }
     }
@@ -4405,6 +4639,23 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
     }
     dm_gfx_leave();
     return VK_SUCCESS;
+}
+VKB(vkQueueSubmit2, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo2 *si, VkFence f) {
+    uint32_t total_cb = 0;
+    for (uint32_t i = 0; i < n; i++) total_cb += si[i].commandBufferInfoCount;
+    VkSubmitInfo stk_si[16], *sub = n <= 16 ? stk_si : zalloc(n * sizeof *sub);
+    VkCommandBuffer stk_cb[32], *cbs = total_cb <= 32 ? stk_cb : zalloc(umax(1, total_cb) * sizeof *cbs);
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t cnt = si[i].commandBufferInfoCount;
+        for (uint32_t j = 0; j < cnt; j++) cbs[off + j] = si[i].pCommandBufferInfos[j].commandBuffer;
+        sub[i] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = cnt, .pCommandBuffers = cnt ? &cbs[off] : NULL};
+        off += cnt;
+    }
+    VkResult r = h_vkQueueSubmit(q, n, sub, f);
+    if (sub != stk_si) free(sub);
+    if (cbs != stk_cb) free(cbs);
+    return r;
 }
 VK(vkQueueBindSparse, VkResult, VkQueue q, uint32_t n, const VkBindSparseInfo *bi, VkFence f) {
     (void)q; (void)bi; if (n) RED1("sparse binding not implemented");
