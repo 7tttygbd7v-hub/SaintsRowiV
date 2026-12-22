@@ -83,6 +83,7 @@
 #   · Kha / Kinc (CrossCode): Haxe Unserializer Bytes strings (s<len>:<haxe-base64>) in main, each decoding to {u32 control_len, control, u32 code_len, code, reflection}, see kha_shaders
 #   · CPCK (CryEngine, Crysis 2 / 3 Remastered): shader cache files (.fxcb) inside backslash-named .pak zip archives, v10 tail directory, Okumura space-filled LZSS, bare GLSLC code + control records, see local_zip_member and cpck_shaders
 #   · YCD v8 (Yacht Club Games, Mina the Hollower): separate NVN stages in .pak.yc archives, see ycd_shaders
+#   · KPKl / bKPK (Kaiko / Keen PakFileDevice, Darksiders Warmastered Edition): block-compressed (aPLib) archives in main or RomFS holding BNSH shaders, see keen_pak_shaders
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
 # Stage: BNSH uses the stage slot; BAHS uses bits 10..13 of SPH word 0 (1 vertex 2 hull 3 domain 4 geometry 5 pixel), and a compute header means compute.
@@ -2388,9 +2389,10 @@ def viper_zip_member(z, info):
     return bytes(out)
 
 def local_zip_member(z, info):
-    """A member whose local header spells its name with backslashes where the central directory has slashes (CryEngine's .pak files in Crysis 2 and 3 Remastered:
-    'config\\CVarGroups\\sys_spec_Full.cfg' against 'config/CVarGroups/sys_spec_Full.cfg'), which zipfile refuses as a name mismatch: read from the local header
-    with the same checks zipfile makes otherwise (the names equal once the separators are, stored or Deflate, the size and the CRC)"""
+    """A member whose local header spells its name with backslashes or different case where the central directory has slashes (CryEngine's .pak files in Crysis 2 and 3 Remastered:
+    'config\\CVarGroups\\sys_spec_Full.cfg' against 'config/CVarGroups/sys_spec_Full.cfg'), which zipfile refuses as a name mismatch, or an Oodle-compressed member
+    (method 15, Kingdom Come: Deliverance): read from the local header with the same checks zipfile makes otherwise (the names equal once separators and case are normalized,
+    stored, Deflate or Oodle, the size and the CRC)"""
     if info.flag_bits & 1: red(f'{info.filename}: encrypted member')
     z.fp.seek(info.header_offset); h = z.fp.read(30)
     if len(h) < 30 or h[:4] != ZIP: red(f'{z.filename or "zip"}/{info.filename}: no local header at {info.header_offset:#x}')
@@ -2401,26 +2403,102 @@ def local_zip_member(z, info):
     if len(local) != nlen: red(f'{info.filename}: truncated local header name')
     try: local_name = local.decode('utf-8' if flags & 0x800 else (getattr(z, 'metadata_encoding', None) or 'cp437'))
     except UnicodeDecodeError: red(f'{info.filename}: undecodable local header name {local!r}')
-    if local_name.replace('\\', '/') != info.orig_filename.replace('\\', '/'):
+    if local_name.replace('\\', '/').lower() != info.orig_filename.replace('\\', '/').lower():
         red(f'{info.filename}: the local header names {local!r}')
     z.fp.seek(info.header_offset + 30 + nlen + xlen); d = z.fp.read(info.compress_size)
-    # CryEngine also marks empty placeholders as Deflate without storing a stream.
-    if info.compress_type == 8 and info.compress_size == info.file_size == 0: out = b''
+    # CryEngine also marks empty placeholders as Deflate or Oodle without storing a stream.
+    if info.compress_type in (8, 15) and info.compress_size == info.file_size == 0: out = b''
     elif info.compress_type == 0: out = d[:info.file_size]
     elif info.compress_type == 8:
         dec = zlib.decompressobj(-15)
         try: out = dec.decompress(d, info.file_size + 1)
         except zlib.error as e: red(f'{info.filename}: invalid Deflate stream ({e})')
         if not dec.eof: red(f'{info.filename}: incomplete or oversized Deflate stream')
-    else: red(f'{info.filename}: compression method {info.compress_type}, not stored or Deflate')
+    elif info.compress_type == 15:
+        out = oodle(d, info.file_size)
+    else: red(f'{info.filename}: compression method {info.compress_type}, not stored, Deflate or Oodle')
     if len(out) != info.file_size or zlib.crc32(out) & 0xFFFFFFFF != info.CRC: red(f'{info.filename}: {len(out)} of {info.file_size} bytes, or a CRC mismatch, from the local header')
     return out
 
+class _OodleZip:
+    """Minimal central-directory reader for ZIP archives that Python's zipfile rejects for extract_version 6.4 (Saber's Oodle-compressed CryEngine .pak files, method 15)."""
+    def __init__(self, fp, infos):
+        self.fp = fp
+        self.filename = getattr(fp, 'name', None)
+        self.metadata_encoding = None
+        self._infos = infos
+        self._by_name = {i.filename: i for i in infos}
+    def infolist(self): return self._infos
+    def getinfo(self, name): return self._by_name[name]
+    def read(self, name): return local_zip_member(self, self.getinfo(name) if isinstance(name, str) else name)
+    def open(self, name):
+        import io
+        return io.BytesIO(self.read(name))
+    def __enter__(self): return self
+    def __exit__(self, *_): pass
+
+def _parse_oodle_zip(source):
+    import zipfile
+    source.seek(0, 2); sz = source.tell()
+    tail_sz = min(sz, 65557)
+    source.seek(sz - tail_sz); tail = source.read(tail_sz)
+    eocd = tail.rfind(b'PK\x05\x06')
+    if eocd < 0 or eocd + 22 > len(tail): raise zipfile.BadZipFile('missing ZIP end-of-central-directory')
+    _, _, _, n_tot, cd_sz, cd_off = struct.unpack_from('<HHHHII', tail, eocd + 4)
+    if n_tot == 0xffff or cd_sz == 0xffffffff or cd_off == 0xffffffff:
+        loc = eocd - 20
+        if loc < 0 or tail[loc:loc + 4] != b'PK\x06\x07': raise zipfile.BadZipFile('missing ZIP64 locator')
+        z64_off, = struct.unpack_from('<Q', tail, loc + 8)
+        source.seek(z64_off); z64 = source.read(56)
+        if len(z64) < 56 or z64[:4] != b'PK\x06\x06': raise zipfile.BadZipFile('missing ZIP64 end-of-central-directory')
+        _, _, _, n_tot, cd_sz, cd_off = struct.unpack_from('<QQQQQQ', z64, 16)
+    if cd_off + cd_sz > sz: raise zipfile.BadZipFile('central directory runs past end of file')
+    source.seek(cd_off); cd = source.read(cd_sz)
+    infos, off = [], 0
+    for _ in range(n_tot):
+        if off + 46 > len(cd) or cd[off:off + 4] != b'PK\x01\x02': raise zipfile.BadZipFile('truncated central directory entry')
+        _, vext, flags, method, _, _, crc, csz, usz, nlen, xlen, clen, _, _, _, lhoff = struct.unpack_from('<HHHHHHIIIHHHHHII', cd, off + 4)
+        if vext > 64: raise NotImplementedError(f'zip file version {vext / 10:.1f}')
+        if off + 46 + nlen + xlen + clen > len(cd): raise zipfile.BadZipFile('truncated central directory entry')
+        raw_name = cd[off + 46:off + 46 + nlen]
+        extra = cd[off + 46 + nlen:off + 46 + nlen + xlen]
+        off += 46 + nlen + xlen + clen
+        if 0xffffffff in (csz, usz, lhoff):
+            eo = 0
+            while eo + 4 <= len(extra):
+                eid, esz = struct.unpack_from('<HH', extra, eo); eo += 4
+                if eid == 0x0001:
+                    vals = extra[eo:eo + esz]; vo = 0
+                    if usz == 0xffffffff and vo + 8 <= len(vals): usz, = struct.unpack_from('<Q', vals, vo); vo += 8
+                    if csz == 0xffffffff and vo + 8 <= len(vals): csz, = struct.unpack_from('<Q', vals, vo); vo += 8
+                    if lhoff == 0xffffffff and vo + 8 <= len(vals): lhoff, = struct.unpack_from('<Q', vals, vo); vo += 8
+                    break
+                eo += esz
+        name = raw_name.decode('utf-8' if flags & 0x800 else 'cp437')
+        info = zipfile.ZipInfo(name)
+        info.orig_filename = name
+        info.flag_bits = flags
+        info.compress_type = method
+        info.CRC = crc
+        info.compress_size = csz
+        info.file_size = usz
+        info.header_offset = lhoff
+        infos.append(info)
+    return _OodleZip(source, infos)
+
+def open_zip(source):
+    import zipfile
+    try: return zipfile.ZipFile(source)
+    except NotImplementedError as e:
+        if 'zip file version 6.4' not in str(e): raise
+        return _parse_oodle_zip(source)
+
 def zip_member(z, name, viper):
-    """Standard ZIP reads use the member's original size and verify its CRC, including Saber's stored members with alignment padding."""
+    """Standard ZIP reads use the member's original size and verify its CRC, including Saber's stored members with alignment padding and Oodle method-15 members."""
     import zipfile
     info = z.getinfo(name)
     if viper and info.compress_type == 0 and info.compress_size != info.file_size: return viper_zip_member(z, info)
+    if isinstance(z, _OodleZip) or info.compress_type == 15: return local_zip_member(z, info)
     try: return z.read(info)
     except zipfile.BadZipFile as e:
         if 'File name in directory' not in str(e): raise
@@ -2576,7 +2654,7 @@ def zip_jobs(files, parts=64):
         with open(p, 'rb') as f: h = f.read(4)
         if h not in (ZIP, VZIP, OCTANE_ZIP): continue   # VZIP: Star Fox's data.zip; OCTANE_ZIP: Avalanche Octane's indexed zips
         try:
-            with open(p, 'rb') as source, zipfile.ZipFile(source) as z:
+            with open(p, 'rb') as source, open_zip(source) as z:
                 infos = [i for i in z.infolist() if not i.is_dir()]
                 if h == OCTANE_ZIP:
                     claimed.add(p)
@@ -2604,8 +2682,7 @@ def zip_jobs(files, parts=64):
 def zip_shaders(path, rel, names, out):
     """A range of zip members (zip_jobs), each inflated and scanned like a loose file: scan_blob, then whole GLSLC outputs (Portal's .nvsb files: a 0x60-byte 'NVSB' header, then one
     GLSLC output of a vertex and a pixel shader)"""
-    import zipfile
-    with open(path, 'rb') as source, zipfile.ZipFile(source) as z:
+    with open(path, 'rb') as source, open_zip(source) as z:
         source.seek(0)
         viper = source.read(4) == VZIP
         for nm in names:
@@ -7813,6 +7890,9 @@ def scan_file_in(args):
     if head[:4] == ZSTD_MAGIC: d = unzs(path)   # by the magic: Paper Mario: The Thousand-Year Door names its zstd files .zst (8,726, its shaders among them)
     else:
         with open(path, 'rb') as f: d = f.read()
+    if d[:4] in (b'KPKl', b'bKPK'):   # Kaiko / Keen PakFileDevice archive (aPLib-compressed blocks holding BNSH shaders)
+        found = keen_pak_shaders(d, '/' + rel)
+        if found: return rel, uniq_keys(found), var_pairs(found), trees
     if d[:4] in (b'SHN!', EMZ, HBH1, CPCK) or d[:8] in (CIVBSF, NNDXDHSC) or (d[:4] == ANVIL_SBIN and d[4:8] == b'\x71\0\0\0'):
         scan_blob(d, '/' + rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -8015,6 +8095,176 @@ def kha_shaders(img, label):
         if why := check(where, stage, ctl, code):
             red(f'{where}: {why}')
         found.append((where, stage, ctl, code))
+    return found
+
+
+def aplib_decompress(src, max_out):
+    """Decompress one aPLib block (aP_depack; used by Kaiko / Keen PakFileDevice, e.g. Darksiders Warmastered Edition main+0xeb5e20)."""
+    if not src or max_out <= 0:
+        raise ValueError('empty aPLib block')
+    n = len(src)
+    out = bytearray()
+    pos = 1
+    out.append(src[0])
+    tag = 0
+    bitcount = 0
+
+    def getbit():
+        nonlocal pos, tag, bitcount
+        if bitcount == 0:
+            if pos >= n:
+                raise ValueError('truncated aPLib bitstream')
+            tag = src[pos]; pos += 1
+            bitcount = 8
+        bit = (tag >> 7) & 1
+        tag = (tag << 1) & 0xff
+        bitcount -= 1
+        return bit
+
+    def getgamma():
+        res = 1
+        while True:
+            res = (res << 1) | getbit()
+            if res > 0x1000000:
+                raise ValueError('overflow in aPLib gamma code')
+            if not getbit():
+                return res
+
+    lwm = 0
+    r0 = 0
+    while True:
+        if getbit():
+            if getbit():
+                if getbit():
+                    offs = 0
+                    for _ in range(4):
+                        offs = (offs << 1) | getbit()
+                    if len(out) >= max_out:
+                        raise ValueError('aPLib block exceeds expected size')
+                    if offs:
+                        if offs > len(out):
+                            raise ValueError(f'aPLib 4-bit offset {offs} exceeds output {len(out)}')
+                        out.append(out[-offs])
+                    else:
+                        out.append(0)
+                    lwm = 0
+                else:
+                    if pos >= n:
+                        raise ValueError('truncated aPLib short match')
+                    b = src[pos]; pos += 1
+                    offs = b >> 1
+                    if offs == 0:
+                        break
+                    length = 2 + (b & 1)
+                    if offs > len(out):
+                        raise ValueError(f'aPLib short offset {offs} exceeds output {len(out)}')
+                    if len(out) + length > max_out:
+                        raise ValueError('aPLib block exceeds expected size')
+                    for _ in range(length):
+                        out.append(out[-offs])
+                    r0 = offs
+                    lwm = 1
+            else:
+                offs = getgamma()
+                if lwm == 0 and offs == 2:
+                    length = getgamma()
+                    if r0 == 0 or r0 > len(out):
+                        raise ValueError(f'aPLib repeat offset {r0} invalid at output {len(out)}')
+                    if len(out) + length > max_out:
+                        raise ValueError('aPLib block exceeds expected size')
+                    for _ in range(length):
+                        out.append(out[-r0])
+                else:
+                    offs -= 3 if lwm == 0 else 2
+                    if pos >= n:
+                        raise ValueError('truncated aPLib match offset')
+                    offs = (offs << 8) | src[pos]; pos += 1
+                    length = getgamma()
+                    if offs >= 32000: length += 1
+                    if offs >= 1280: length += 1
+                    if offs < 128: length += 2
+                    if offs == 0 or offs > len(out):
+                        raise ValueError(f'aPLib offset {offs} invalid at output {len(out)}')
+                    if len(out) + length > max_out:
+                        raise ValueError('aPLib block exceeds expected size')
+                    for _ in range(length):
+                        out.append(out[-offs])
+                    r0 = offs
+                lwm = 1
+        else:
+            if pos >= n:
+                raise ValueError('truncated aPLib literal')
+            if len(out) >= max_out:
+                raise ValueError('aPLib block exceeds expected size')
+            out.append(src[pos]); pos += 1
+            lwm = 0
+    return bytes(out)
+
+
+def keen_pak_shaders(d, label):
+    """Kaiko / Keen PakFileDevice compressed archives ('KPKl' little-endian or 'bKPK' big-endian) embedded in main or RomFS.
+    Header: {4s magic, u32 flags, u32 align, u32 chunk_size, u64 dir_off, u64 reserved}; directory at dir_off: {u32 count,
+    count * {u32 hash, u32 off_units}}; each entry at off_units * align: {u32 uncomp_size, u32 nblk, u32 comp_size[nblk],
+    aPLib blocks (or raw bytes when nblk == 0)}. Darksiders Warmastered Edition embeds its 77 built-in engine BNSH shaders
+    (Scaleform, FXAA, bloom, video, post-processing) in main's /linkedresourcespakfile KPKl archive."""
+    found = []
+    n = len(d)
+    for magic, order in ((b'KPKl', '<'), (b'bKPK', '>')):
+        pos = 0
+        while True:
+            base = d.find(magic, pos)
+            if base < 0:
+                break
+            pos = base + 4
+            if base + 0x20 > n:
+                continue
+            flags, align, chunk_sz, dir_off = struct.unpack_from(order + 'IIIQ', d, base + 4)
+            if flags != 0 or align == 0 or align > 0x10000 or (align & (align - 1)) != 0:
+                continue
+            if not (0x100 <= chunk_sz <= 0x1000000) or not (0x20 <= dir_off <= n - base - 4):
+                continue
+            count, = struct.unpack_from(order + 'I', d, base + dir_off)
+            if count == 0 or count > 0x100000 or dir_off + 4 + count * 8 > n - base:
+                continue
+            entries = [struct.unpack_from(order + 'II', d, base + dir_off + 4 + i * 8)[1] * align for i in range(count)]
+            if any(not (0x20 <= off <= dir_off - 8) for off in entries):
+                continue
+            for i, rel_off in enumerate(entries):
+                off = base + rel_off
+                uncomp_sz, nblk = struct.unpack_from(order + 'II', d, off)
+                where = f'{label}#KPK@{base:#x}#{i}'
+                if nblk == 0:
+                    if rel_off + 8 + uncomp_sz <= dir_off:
+                        raw = d[off + 8:off + 8 + uncomp_sz]
+                    elif uncomp_sz >= 8 and rel_off + uncomp_sz == dir_off:
+                        # Keen KPKl's trailing filename table stores its own 8-byte header inside its size word
+                        raw = d[off + 8:base + dir_off]
+                    else:
+                        red(f'{where}: raw entry exceeds KPK directory')
+                else:
+                    hdr_end = rel_off + 8 + nblk * 4
+                    if hdr_end > dir_off or uncomp_sz > nblk * chunk_sz:
+                        red(f'{where}: invalid KPK block table ({nblk} blocks for {uncomp_sz} bytes)')
+                    blk_sizes = struct.unpack_from(order + f'{nblk}I', d, off + 8)
+                    p = base + hdr_end
+                    if hdr_end + sum(blk_sizes) > dir_off:
+                        red(f'{where}: KPK block payloads exceed directory')
+                    chunks = []
+                    rem = uncomp_sz
+                    for bsz in blk_sizes:
+                        want = min(chunk_sz, rem)
+                        try:
+                            dec = aplib_decompress(d[p:p + bsz], want)
+                        except ValueError as e:
+                            red(f'{where}: {e}')
+                        chunks.append(dec)
+                        rem -= len(dec)
+                        p += bsz
+                    raw = b''.join(chunks)
+                    if len(raw) != uncomp_sz:
+                        red(f'{where}: decoded {len(raw)} bytes, expected {uncomp_sz}')
+                scan_blob(raw, where, found)
+            pos = base + dir_off + 4 + count * 8
     return found
 
 
@@ -8387,6 +8637,8 @@ def main():
             found += spelunky_shaders(img, 'main' + ('@' + tag if tag else ''))
         if KHA_SHADER_MAGIC in img:
             found += kha_shaders(img, 'main' + ('@' + tag if tag else ''))
+        if b'KPKl' in img or b'bKPK' in img:
+            found += keen_pak_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
         if CGSB in img: found += cgsb_scan(img, 'main' + ('@' + tag if tag else ''))   # FromSoftware Switch 2 embedded CGSB shaders in main
         found += raw_shaders(img, 'main' + ('@' + tag if tag else ''),
