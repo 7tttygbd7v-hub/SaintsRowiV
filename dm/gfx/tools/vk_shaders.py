@@ -41,6 +41,7 @@ from hovercraft import read_dtz, records
 import nso
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
+import crab
 import vk_geom
 import vk_gro
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
@@ -49,8 +50,8 @@ MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
 FSL_MAGIC = b'@FSL'
 FSL_HEADER_SIZES = (36, 12)   # The Forge 1.54+ (36-byte FSLHeader) and 1.53 (12-byte)
-CRAB_MAGIC = b'CRAB'
-CRAB_FOOTER = b'CAOE'
+CRAB_MAGIC = crab.MAGIC
+CRAB_FOOTER = crab.FOOTER
 MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 BGFX_SHADER = re.compile(rb'[VF]SH[\x05\x06\x08]|CSH\x03')
 GODOT_CACHE = b'GDSC'   # Godot's shader cache file (ShaderRD): its header, then the variants' binaries
@@ -160,30 +161,46 @@ def fsl_modules(data):
 
 def crab_modules(f):
     """Read uncompressed SPIR-V members from a Pixelbite CRAB (.bar) archive."""
-    total = f.seek(0, 2)
-    if total < 20: return
-    f.seek(0)
-    if f.read(8) != CRAB_MAGIC + struct.pack('<I', 1): return
-    f.seek(total - 8)
-    toc_off, footer = struct.unpack('<I4s', f.read(8))
-    if footer != CRAB_FOOTER or toc_off < 8 or toc_off + 4 > total - 8: return
-    f.seek(toc_off)
-    toc = f.read(total - 8 - toc_off)
-    count = struct.unpack_from('<I', toc, 0)[0]
-    pos = 4
-    entries = []
-    for _ in range(count):
-        if pos + 11 > len(toc): return
-        off, size, flags, name_len = struct.unpack_from('<IIBH', toc, pos); pos += 11
-        if pos + name_len + 4 > len(toc): return
-        name = toc[pos:pos + name_len].rstrip(b'\x00').decode('utf-8', 'replace')
-        pos += name_len + 4
-        if flags == 0 and name.lower().endswith('.spv') and off >= 8 and size >= 24 and size % 4 == 0 and off + size <= toc_off:
-            entries.append((name, off, size))
-    for name, off, size in entries:
-        f.seek(off)
-        data = f.read(size)
-        if len(data) == size and whole_module(data, 0, size): yield name, data
+    for name, data in crab.entries(f, ('.spv',)):
+        if whole_module(data, 0, len(data)): yield name, data
+
+
+def shader_kind(path, head):
+    """Classify a loose RomFS file by the Vulkan shader container vk_shaders reads, or None."""
+    if head.startswith(SPIRV_MAGIC): return 'spirv'
+    if head.startswith(FSL_MAGIC): return 'fsl'
+    if head == crab.HEADER: return 'crab'
+    if head == MATERIAL_MAGIC: return 'material'
+    if head.startswith(GODOT_CACHE) and os.fspath(path).endswith('.vulkan.cache'): return 'godot'
+    if head.startswith(b'ucfb'): return 'ucfb'
+    if os.path.basename(os.fspath(path)).lower().endswith('.dtz'): return 'dtz'
+    if vk_gro.is_shader_archive(path, head): return 'gro'
+    return None
+
+
+def update_content_digest(h, rel, path):
+    """Update SHA-256 hash h with the Vulkan shader content of path (relative path rel), skipping non-shader assets."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(8)
+            kind = shader_kind(path, head)
+            if kind is None: return
+            if kind == 'crab':
+                for name, data in crab_modules(f):
+                    h.update(f'crab\0{rel}\0{name}\0'.encode())
+                    h.update(hashlib.sha256(data).digest())
+                return
+            if kind == 'ucfb':
+                for offset, data in ucfb_modules(f):
+                    h.update(f'ucfb\0{rel}\0{offset}\0'.encode())
+                    h.update(hashlib.sha256(data).digest())
+                return
+            fh = hashlib.sha256(head)
+            while chunk := f.read(1 << 20): fh.update(chunk)
+    except OSError:
+        h.update(f'err\0{rel}\0'.encode())
+    else:
+        h.update(f'vk\0{rel}\0'.encode()); h.update(fh.digest())
 
 
 def shader_inputs(root):
@@ -195,14 +212,7 @@ def shader_inputs(root):
         for f in sorted(fs):
             p = os.path.join(d, f)
             with open(p, 'rb') as fh: head = fh.read(8)
-            if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
-            elif head.startswith(FSL_MAGIC): yield p, 'fsl'
-            elif head == CRAB_MAGIC + struct.pack('<I', 1): yield p, 'crab'
-            elif head == MATERIAL_MAGIC: yield p, 'material'
-            elif head.startswith(GODOT_CACHE) and p.endswith('.vulkan.cache'): yield p, 'godot'
-            elif head.startswith(b'ucfb'): yield p, 'ucfb'
-            elif f.lower().endswith('.dtz'): yield p, 'dtz'
-            elif vk_gro.is_shader_archive(p, head): yield p, 'gro'
+            if kind := shader_kind(p, head): yield p, kind
 
 
 def godot_modules(data):
