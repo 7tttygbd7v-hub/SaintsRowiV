@@ -1,0 +1,57 @@
+name: GitHub-hosted Metal 4 preflight
+
+on:
+  push:
+    branches:
+      - ci/github-hosted-ipa-build
+    paths:
+      - .github/workflows/metal4-preflight.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Check Xcode 27 and Metal 4
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - name: Report runner and Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner: ${RUNNER_OS} / ${RUNNER_ARCH}"
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+          xcrun --find metal
+          xcrun metal --version
+
+      - name: Probe Metal 4 GPU support
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/metal4-preflight.swift <<'SWIFT'
+          import Foundation
+          import Metal
+
+          guard let device = MTLCreateSystemDefaultDevice() else {
+              fputs("FAIL: no Metal device is exposed to this GitHub-hosted runner.\\n", stderr)
+              exit(2)
+          }
+
+          print("Metal device: \\(device.name)")
+          if #available(macOS 27.0, *) {
+              let supported = device.supportsFamily(.metal4)
+              print("Metal 4 GPU family: \\(supported ? "SUPPORTED" : "NOT SUPPORTED")")
+              if !supported {
+                  fputs("FAIL: the runner's Metal device does not support the Metal 4 GPU family.\\n", stderr)
+                  exit(3)
+              }
+          } else {
+              fputs("FAIL: this runner is not running macOS 27 or later.\\n", stderr)
+              exit(4)
+          }
+          SWIFT
+          xcrun swift /tmp/metal4-preflight.swift
