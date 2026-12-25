@@ -1,9 +1,9 @@
 name: GitHub-hosted Metal 4 preflight
 
 on:
-  push:
+  pull_request:
     branches:
-      - ci/github-hosted-ipa-build
+      - no-bc
     paths:
       - .github/workflows/metal4-preflight.yml
   workflow_dispatch:
@@ -37,20 +37,20 @@ jobs:
           import Metal
 
           guard let device = MTLCreateSystemDefaultDevice() else {
-              fputs("FAIL: no Metal device is exposed to this GitHub-hosted runner.\\n", stderr)
+              fputs("FAIL: no Metal device is exposed to this GitHub-hosted runner.\n", stderr)
               exit(2)
           }
 
-          print("Metal device: \\(device.name)")
+          print("Metal device: \(device.name)")
           if #available(macOS 27.0, *) {
               let supported = device.supportsFamily(.metal4)
-              print("Metal 4 GPU family: \\(supported ? "SUPPORTED" : "NOT SUPPORTED")")
+              print("Metal 4 GPU family: \(supported ? "SUPPORTED" : "NOT SUPPORTED")")
               if !supported {
-                  fputs("FAIL: the runner's Metal device does not support the Metal 4 GPU family.\\n", stderr)
+                  fputs("FAIL: the runner's Metal device does not support the Metal 4 GPU family.\n", stderr)
                   exit(3)
               }
           } else {
-              fputs("FAIL: this runner is not running macOS 27 or later.\\n", stderr)
+              fputs("FAIL: this runner is not running macOS 27 or later.\n", stderr)
               exit(4)
           }
           SWIFT
